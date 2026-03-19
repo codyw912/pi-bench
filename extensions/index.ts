@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
-import type { Component, TUI } from "@mariozechner/pi-tui";
-import { matchesKey, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
+import { DynamicBorder } from "@mariozechner/pi-coding-agent";
+import type { Component, SelectItem, TUI } from "@mariozechner/pi-tui";
+import { Container, matchesKey, SelectList, Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -66,6 +67,16 @@ type ParsedBenchArgs = {
   action: "startup" | "suite" | "report" | "help";
   profile: BenchProfileName;
   filter: string;
+};
+
+type CombinedStartupInfo = {
+  stats: StartupStats;
+  sumOfIndividualDeltasMs: number;
+};
+
+type CombinedSuiteInfo = {
+  stats: SuiteStats;
+  sumOfIndividualDeltas: Record<SuiteCaseName, number>;
 };
 
 type StoredReport = {
@@ -477,7 +488,7 @@ class RpcChild {
   private readonly exitPromise: Promise<void>;
   private exitResolved = false;
 
-  constructor(loadSpec?: string) {
+  constructor(loadSpec?: string | string[]) {
     const args = [
       "--mode",
       "rpc",
@@ -490,7 +501,10 @@ class RpcChild {
     ];
 
     if (loadSpec) {
-      args.push("-e", loadSpec);
+      const specs = Array.isArray(loadSpec) ? loadSpec : [loadSpec];
+      for (const spec of specs) {
+        args.push("-e", spec);
+      }
     }
     args.push("-e", harnessPath);
 
@@ -642,7 +656,7 @@ class RpcChild {
   }
 }
 
-async function measureStartupOnce(loadSpec?: string): Promise<number> {
+async function measureStartupOnce(loadSpec?: string | string[]): Promise<number> {
   const token = randomUUID();
   const child = new RpcChild(loadSpec);
   const start = nowMs();
@@ -657,7 +671,7 @@ async function measureStartupOnce(loadSpec?: string): Promise<number> {
   }
 }
 
-async function benchmarkStartup(loadSpec: string | undefined, warmups: number, runs: number): Promise<{ meanMs: number; medianMs: number; p95Ms: number; minMs: number; maxMs: number; samples: number[] }> {
+async function benchmarkStartup(loadSpec: string | string[] | undefined, warmups: number, runs: number): Promise<{ meanMs: number; medianMs: number; p95Ms: number; minMs: number; maxMs: number; samples: number[] }> {
   const samples: number[] = [];
   for (let index = 0; index < warmups + runs; index += 1) {
     const duration = await measureStartupOnce(loadSpec);
@@ -717,7 +731,7 @@ async function measureSuiteCase(child: RpcChild, caseName: SuiteCaseName, warmup
   };
 }
 
-async function benchmarkSuite(loadSpec: string | undefined, warmups: number, runs: number): Promise<Record<SuiteCaseName, { meanMs: number; medianMs: number; p95Ms: number; maxMs: number; samples: number[] }>> {
+async function benchmarkSuite(loadSpec: string | string[] | undefined, warmups: number, runs: number): Promise<Record<SuiteCaseName, { meanMs: number; medianMs: number; p95Ms: number; maxMs: number; samples: number[] }>> {
   const child = new RpcChild(loadSpec);
   try {
     const readyToken = randomUUID();
@@ -742,6 +756,7 @@ function startupReportLines(
   baseline: { meanMs: number; medianMs: number; p95Ms: number; minMs: number; maxMs: number },
   results: StartupStats[],
   failures: FailedTarget[],
+  combined: CombinedStartupInfo | null,
   filter: string,
   profile: BenchProfileName,
 ): string[] {
@@ -765,6 +780,14 @@ function startupReportLines(
     lines.push("");
   }
 
+  if (combined) {
+    lines.push("Combined (all extensions loaded together)");
+    lines.push(`  ${formatCell("mean", formatMs(combined.stats.meanMs))} | ${formatCell("delta", formatDelta(combined.stats.deltaMs))} | ${formatCell("median", formatMs(combined.stats.medianMs))}`);
+    lines.push(`  ${formatCell("p95", formatMs(combined.stats.p95Ms))} | ${formatCell("min", formatMs(combined.stats.minMs))} | ${formatCell("max", formatMs(combined.stats.maxMs))}`);
+    lines.push(`  individual deltas sum  ${formatDelta(combined.sumOfIndividualDeltasMs)}`);
+    lines.push("");
+  }
+
   return appendFailures(lines, failures);
 }
 
@@ -772,6 +795,7 @@ function suiteReportLines(
   baseline: Record<SuiteCaseName, { meanMs: number; medianMs: number; p95Ms: number; maxMs: number }>,
   results: SuiteStats[],
   failures: FailedTarget[],
+  combined: CombinedSuiteInfo | null,
   filter: string,
   profile: BenchProfileName,
 ): string[] {
@@ -794,6 +818,17 @@ function suiteReportLines(
     for (const [caseName, stats] of Object.entries(result.cases) as Array<[SuiteCaseName, CaseStats]>) {
       lines.push(`  ${caseName.padEnd(16)} mean ${formatMs(stats.meanMs)} | delta ${formatDelta(stats.deltaMs)} | median ${formatMs(stats.medianMs)}`);
       lines.push(`  ${"".padEnd(16)} p95 ${formatMs(stats.p95Ms)} | max ${formatMs(stats.maxMs)}`);
+    }
+    lines.push("");
+  }
+
+  if (combined) {
+    lines.push("Combined (all extensions loaded together)");
+    for (const [caseName, stats] of Object.entries(combined.stats.cases) as Array<[SuiteCaseName, CaseStats]>) {
+      const sumDelta = combined.sumOfIndividualDeltas[caseName];
+      lines.push(`  ${caseName.padEnd(16)} mean ${formatMs(stats.meanMs)} | delta ${formatDelta(stats.deltaMs)} | median ${formatMs(stats.medianMs)}`);
+      lines.push(`  ${"".padEnd(16)} p95 ${formatMs(stats.p95Ms)} | max ${formatMs(stats.maxMs)}`);
+      lines.push(`  ${"".padEnd(16)} individual deltas sum  ${formatDelta(sumDelta)}`);
     }
     lines.push("");
   }
@@ -856,34 +891,78 @@ function helpLines(): string[] {
   return [
     "Pi Bench",
     "",
+    "/bench                                interactive menu",
     "/bench startup [quick|deep] [filter]  benchmark each discovered extension individually",
     "/bench suite [quick|deep] [filter]    run model-free command and input benchmarks",
-    "/bench report            show the latest benchmark report",
+    "/bench report                         show the latest benchmark report",
   ];
 }
 
-async function showLines(ctx: any, title: string, lines: string[]): Promise<void> {
-  if (ctx.hasUI && isInteractiveTty()) {
-    await ctx.ui.select(title, lines);
-    return;
-  }
+async function showBenchMenu(ctx: any): Promise<ParsedBenchArgs | null> {
+  const items: SelectItem[] = [
+    { value: "startup:quick", label: "Startup (quick)", description: `${BENCH_PROFILES.quick.startupWarmups} warmup + ${BENCH_PROFILES.quick.startupRuns} measured runs per target` },
+    { value: "startup:deep", label: "Startup (deep)", description: `${BENCH_PROFILES.deep.startupWarmups} warmups + ${BENCH_PROFILES.deep.startupRuns} measured runs per target` },
+    { value: "suite:quick", label: "Suite (quick)", description: `${BENCH_PROFILES.quick.suiteWarmups} warmup + ${BENCH_PROFILES.quick.suiteRuns} measured runs per case` },
+    { value: "suite:deep", label: "Suite (deep)", description: `${BENCH_PROFILES.deep.suiteWarmups} warmups + ${BENCH_PROFILES.deep.suiteRuns} measured runs per case` },
+    { value: "report:", label: "View last report", description: "Reopen the most recent benchmark report" },
+  ];
 
-  ctx.ui.notify(lines.join(" | "), "info");
+  const result = await ctx.ui.custom<string | null>((tui: any, theme: any, _kb: any, done: (result: string | null) => void) => {
+    const container = new Container();
+    container.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
+    container.addChild(new Text(theme.fg("accent", theme.bold(" Pi Bench")), 1, 0));
+
+    const selectList = new SelectList(items, items.length, {
+      selectedPrefix: (t: string) => theme.fg("accent", t),
+      selectedText: (t: string) => theme.fg("accent", t),
+      description: (t: string) => theme.fg("muted", t),
+      scrollInfo: (t: string) => theme.fg("dim", t),
+      noMatch: (t: string) => theme.fg("warning", t),
+    });
+    selectList.onSelect = (item: SelectItem) => done(item.value);
+    selectList.onCancel = () => done(null);
+    container.addChild(selectList);
+
+    container.addChild(new Text(theme.fg("dim", " ↑↓ navigate • enter select • esc cancel"), 1, 0));
+    container.addChild(new DynamicBorder((s: string) => theme.fg("accent", s)));
+
+    return {
+      render: (w: number) => container.render(w),
+      invalidate: () => container.invalidate(),
+      handleInput: (data: string) => { selectList.handleInput(data); tui.requestRender(); },
+    };
+  });
+
+  if (!result) return null;
+
+  const [action, profile] = result.split(":");
+  if (action === "report") return { action: "report", profile: "quick", filter: "" };
+  return {
+    action: action as "startup" | "suite",
+    profile: (profile || "quick") as BenchProfileName,
+    filter: "",
+  };
 }
 
 export default function piBench(pi: ExtensionAPI) {
   pi.registerCommand("bench", {
     description: "Benchmark Pi extensions in isolated child sessions",
     handler: async (args, ctx) => {
-      const parsed = parseBenchArgs(args);
+      let parsed = parseBenchArgs(args);
+
+      if (parsed.action === "help") {
+        if (ctx.hasUI && isInteractiveTty()) {
+          const choice = await showBenchMenu(ctx);
+          if (!choice) return;
+          parsed = choice;
+        } else {
+          ctx.ui.notify(helpLines().join("\n"), "info");
+          return;
+        }
+      }
 
       if (parsed.action === "report") {
         await showFullReport(ctx);
-        return;
-      }
-
-      if (parsed.action === "help") {
-        await showLines(ctx, "Pi Bench", helpLines());
         return;
       }
 
@@ -894,7 +973,7 @@ export default function piBench(pi: ExtensionAPI) {
         return;
       }
 
-      const mode: BenchMode = parsed.action;
+      const mode = parsed.action as BenchMode;
       const profileConfig = BENCH_PROFILES[parsed.profile];
       ctx.ui.setStatus(BENCH_STATUS_KEY, `Running ${parsed.profile} ${mode} benchmark for ${targets.length} target(s)...`);
 
@@ -927,8 +1006,33 @@ export default function piBench(pi: ExtensionAPI) {
             }
           }
 
+          let combinedStartup: CombinedStartupInfo | null = null;
+          if (results.length > 1) {
+            ctx.ui.setStatus(BENCH_STATUS_KEY, `${parsed.profile} startup: combined (all ${targets.length} extensions)`);
+            try {
+              const allSpecs = targets.map((t) => t.loadSpec);
+              const combinedStats = await benchmarkStartup(allSpecs, profileConfig.startupWarmups, profileConfig.startupRuns);
+              const sumOfDeltas = results.reduce((sum, r) => sum + r.deltaMs, 0);
+              combinedStartup = {
+                stats: {
+                  label: `Combined (all ${targets.length} extensions)`,
+                  loadSpec: "",
+                  meanMs: combinedStats.meanMs,
+                  medianMs: combinedStats.medianMs,
+                  p95Ms: combinedStats.p95Ms,
+                  minMs: combinedStats.minMs,
+                  maxMs: combinedStats.maxMs,
+                  deltaMs: combinedStats.meanMs - baseline.meanMs,
+                },
+                sumOfIndividualDeltasMs: sumOfDeltas,
+              };
+            } catch {
+              // Combined measurement failed — individual results are still useful
+            }
+          }
+
           results.sort((a, b) => b.deltaMs - a.deltaMs);
-          const rawLines = startupReportLines(baseline, results, failures, parsed.filter, parsed.profile);
+          const rawLines = startupReportLines(baseline, results, failures, combinedStartup, parsed.filter, parsed.profile);
           const path = createReportPath("startup", parsed.profile);
           const lines = finalizeReportLines(rawLines, path);
           writeFileSync(path, `${lines.join("\n")}\n`, "utf8");
@@ -984,6 +1088,38 @@ export default function piBench(pi: ExtensionAPI) {
           }
         }
 
+        let combinedSuite: CombinedSuiteInfo | null = null;
+        if (results.length > 1) {
+          ctx.ui.setStatus(BENCH_STATUS_KEY, `${parsed.profile} suite: combined (all ${targets.length} extensions)`);
+          try {
+            const allSpecs = targets.map((t) => t.loadSpec);
+            const combinedStats = await benchmarkSuite(allSpecs, profileConfig.suiteWarmups, profileConfig.suiteRuns);
+            const caseNames: SuiteCaseName[] = ["command-noop", "input-handled", "input-transform"];
+            const sumOfDeltas = {} as Record<SuiteCaseName, number>;
+            const cases = {} as Record<SuiteCaseName, CaseStats>;
+            for (const cn of caseNames) {
+              sumOfDeltas[cn] = results.reduce((sum, r) => sum + r.cases[cn].deltaMs, 0);
+              cases[cn] = {
+                meanMs: combinedStats[cn].meanMs,
+                medianMs: combinedStats[cn].medianMs,
+                p95Ms: combinedStats[cn].p95Ms,
+                maxMs: combinedStats[cn].maxMs,
+                deltaMs: combinedStats[cn].meanMs - baseline[cn].meanMs,
+              };
+            }
+            combinedSuite = {
+              stats: {
+                label: `Combined (all ${targets.length} extensions)`,
+                loadSpec: "",
+                cases,
+              },
+              sumOfIndividualDeltas: sumOfDeltas,
+            };
+          } catch {
+            // Combined measurement failed — individual results are still useful
+          }
+        }
+
         results.sort((a, b) => b.cases["input-transform"].deltaMs - a.cases["input-transform"].deltaMs);
         const rawLines = suiteReportLines(
           {
@@ -1008,6 +1144,7 @@ export default function piBench(pi: ExtensionAPI) {
           },
           results,
           failures,
+          combinedSuite,
           parsed.filter,
           parsed.profile,
         );

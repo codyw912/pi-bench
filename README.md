@@ -9,6 +9,7 @@ It is built for one job: tell you which extensions make Pi feel heavier, without
 - startup overhead for each discovered extension against a harness-only baseline
 - model-free command dispatch overhead
 - model-free input handling overhead for handled and transform-then-handled prompts
+- combined "all extensions loaded" measurement to reveal whether overhead is additive or shared
 - quick and deep sampling modes for faster feedback or lower-noise results
 - per-target failures without aborting the full run
 
@@ -16,11 +17,21 @@ It does not benchmark real provider or model latency.
 
 ## Commands
 
+- `/bench` - interactive menu to choose benchmark mode and profile
 - `/bench startup [quick|deep] [filter]` - benchmark startup overhead per extension
 - `/bench suite [quick|deep] [filter]` - run model-free command/input benchmarks per extension
 - `/bench report` - reopen the most recent report
 
 `quick` is the default. Use `deep` when you want more measured runs and less noise.
+
+## Combined Measurement
+
+When there are 2+ successful individual targets, `pi-bench` runs an additional measurement with all extensions loaded simultaneously. The report shows:
+
+- **delta** — the combined overhead vs baseline
+- **individual deltas sum** — the sum of each individual extension's delta
+
+If the combined delta is less than the sum of individual deltas, there is shared startup cost being amortized across extensions. If they are roughly equal, overhead is additive.
 
 ## Discovery
 
@@ -49,6 +60,7 @@ pi install /absolute/path/to/pi-bench
 ## Examples
 
 ```text
+/bench
 /bench startup
 /bench startup deep
 /bench startup deep subagents
@@ -73,6 +85,7 @@ Reports are also written to `~/.pi/agent/bench-reports/`.
 - `delta` is compared against the baseline mean for the same benchmark
 - startup compares total child-session bring-up time
 - suite compares the same synthetic case across baseline and target runs
+- `individual deltas sum` in the combined section is the sum of all individual deltas — compare with the combined `delta` to see if overhead is sub-additive
 
 ## Scope
 
