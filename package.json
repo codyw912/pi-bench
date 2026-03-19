@@ -9,6 +9,14 @@
     "benchmark",
     "performance"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/codyw912/pi-bench.git"
+  },
+  "homepage": "https://github.com/codyw912/pi-bench#readme",
+  "bugs": {
+    "url": "https://github.com/codyw912/pi-bench/issues"
+  },
   "license": "MIT",
   "files": [
     "extensions/**/*.ts",
