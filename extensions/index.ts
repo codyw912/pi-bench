@@ -1,0 +1,1027 @@
+import type { ExtensionAPI } from "@mariozechner/pi-coding-agent";
+import type { Component, TUI } from "@mariozechner/pi-tui";
+import { matchesKey, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
+
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, extname, join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+type BenchMode = "startup" | "suite";
+type BenchProfileName = "quick" | "deep";
+type SuiteCaseName = "command-noop" | "input-handled" | "input-transform";
+type NotifyEvent = {
+  type: "extension_ui_request";
+  method: string;
+  message?: string;
+};
+
+type BenchTarget = {
+  label: string;
+  loadSpec: string;
+  key: string;
+  sourceType: "package" | "extension";
+  scope: "user" | "project";
+};
+
+type StartupStats = {
+  label: string;
+  loadSpec: string;
+  meanMs: number;
+  medianMs: number;
+  p95Ms: number;
+  minMs: number;
+  maxMs: number;
+  deltaMs: number;
+};
+
+type CaseStats = {
+  meanMs: number;
+  medianMs: number;
+  p95Ms: number;
+  maxMs: number;
+  deltaMs: number;
+};
+
+type SuiteStats = {
+  label: string;
+  loadSpec: string;
+  cases: Record<SuiteCaseName, CaseStats>;
+};
+
+type FailedTarget = {
+  label: string;
+  loadSpec: string;
+  error: string;
+};
+
+type SettingsShape = {
+  packages?: unknown;
+  extensions?: unknown;
+};
+
+type ParsedBenchArgs = {
+  action: "startup" | "suite" | "report" | "help";
+  profile: BenchProfileName;
+  filter: string;
+};
+
+type StoredReport = {
+  title: string;
+  lines: string[];
+  path: string;
+};
+
+type PendingNotify = {
+  predicate: (event: NotifyEvent) => boolean;
+  resolve: (event: NotifyEvent) => void;
+  reject: (error: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
+
+type ThemeLike = {
+  fg: (name: string, text: string) => string;
+  bold: (text: string) => string;
+};
+
+const BENCH_PROFILES = {
+  quick: {
+    startupWarmups: 1,
+    startupRuns: 4,
+    suiteWarmups: 1,
+    suiteRuns: 8,
+  },
+  deep: {
+    startupWarmups: 2,
+    startupRuns: 12,
+    suiteWarmups: 2,
+    suiteRuns: 24,
+  },
+} satisfies Record<BenchProfileName, {
+  startupWarmups: number;
+  startupRuns: number;
+  suiteWarmups: number;
+  suiteRuns: number;
+}>;
+const CHILD_TIMEOUT_MS = 8000;
+const PI_BIN = "pi";
+const BENCH_STATUS_KEY = "pi-bench";
+const READY_PREFIX = "__PI_BENCH_READY__:";
+const NOOP_PREFIX = "__PI_BENCH_NOOP__:";
+const HANDLED_PREFIX = "__PI_BENCH_HANDLED__:";
+const FINAL_PREFIX = "__PI_BENCH_FINAL__:";
+const TRANSFORM_PREFIX = "__PI_BENCH_TRANSFORM__:";
+
+const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const harnessPath = join(packageRoot, "internal", "harness.ts");
+
+let lastReport: StoredReport | null = null;
+
+function nowMs(): number {
+  return Number(process.hrtime.bigint()) / 1_000_000;
+}
+
+function average(values: number[]): number {
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 0) {
+    return (sorted[middle - 1] + sorted[middle]) / 2;
+  }
+  return sorted[middle];
+}
+
+function percentile95(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const index = Math.min(sorted.length - 1, Math.ceil(sorted.length * 0.95) - 1);
+  return sorted[index];
+}
+
+function formatMs(value: number): string {
+  if (value >= 1000) return `${(value / 1000).toFixed(2)}s`;
+  if (value >= 100) return `${value.toFixed(0)}ms`;
+  if (value >= 10) return `${value.toFixed(1)}ms`;
+  return `${value.toFixed(2)}ms`;
+}
+
+function formatDelta(value: number): string {
+  const sign = value >= 0 ? "+" : "-";
+  return `${sign}${formatMs(Math.abs(value))}`;
+}
+
+function formatCell(label: string, value: string): string {
+  return `${label.padEnd(10)} ${value}`;
+}
+
+function formatTargetTitle(index: number, total: number, label: string): string {
+  return `${String(index).padStart(String(total).length, " ")}/${total}  ${label}`;
+}
+
+function profileSummary(profile: BenchProfileName, mode: BenchMode): string {
+  const config = BENCH_PROFILES[profile];
+  if (mode === "startup") {
+    return `${profile} mode  ${config.startupWarmups} warmup + ${config.startupRuns} measured runs per target`;
+  }
+  return `${profile} mode  ${config.suiteWarmups} warmup + ${config.suiteRuns} measured runs per target case`;
+}
+
+class ReportViewer implements Component {
+  private scrollOffset = 0;
+  private readonly maxVisibleLines = 20;
+
+  constructor(
+    private readonly tui: TUI,
+    private readonly theme: ThemeLike,
+    private readonly title: string,
+    private readonly lines: string[],
+    private readonly onClose: () => void,
+  ) {}
+
+  handleInput(data: string): void {
+    if (matchesKey(data, "escape") || matchesKey(data, "ctrl+c") || data === "q") {
+      this.onClose();
+      return;
+    }
+
+    if (matchesKey(data, "up") || data === "k") {
+      this.scrollOffset = Math.max(0, this.scrollOffset - 1);
+      this.tui.requestRender();
+      return;
+    }
+
+    if (matchesKey(data, "down") || data === "j") {
+      this.scrollOffset = Math.min(this.maxScrollOffset(), this.scrollOffset + 1);
+      this.tui.requestRender();
+      return;
+    }
+
+    if (matchesKey(data, "pageup")) {
+      this.scrollOffset = Math.max(0, this.scrollOffset - this.maxVisibleLines);
+      this.tui.requestRender();
+      return;
+    }
+
+    if (matchesKey(data, "pagedown")) {
+      this.scrollOffset = Math.min(this.maxScrollOffset(), this.scrollOffset + this.maxVisibleLines);
+      this.tui.requestRender();
+    }
+  }
+
+  render(width: number): string[] {
+    const innerWidth = Math.max(20, width - 2);
+    const padLine = (text: string) => truncateToWidth(text, innerWidth, "...", true).padEnd(innerWidth, " ");
+    const border = (char: string) => this.theme.fg("border", char);
+    const result: string[] = [];
+    const title = truncateToWidth(` ${this.title} `, innerWidth);
+    const titlePad = Math.max(0, innerWidth - visibleWidth(title));
+
+    result.push(border("╭") + this.theme.fg("accent", this.theme.bold(title)) + border("─".repeat(titlePad) + "╮"));
+
+    const visibleLines = this.lines.slice(this.scrollOffset, this.scrollOffset + this.maxVisibleLines);
+    const above = this.scrollOffset;
+    const below = Math.max(0, this.lines.length - this.maxVisibleLines - this.scrollOffset);
+    const scrollInfo = above > 0 || below > 0 ? `scroll  ↑${above} ↓${below}` : "scroll  complete";
+    result.push(border("│") + padLine(` ${this.theme.fg("dim", scrollInfo)}`) + border("│"));
+    result.push(border("│") + padLine("") + border("│"));
+
+    for (const line of visibleLines) {
+      result.push(border("│") + padLine(` ${line}`) + border("│"));
+    }
+
+    for (let index = visibleLines.length; index < this.maxVisibleLines; index += 1) {
+      result.push(border("│") + padLine("") + border("│"));
+    }
+
+    result.push(border("│") + padLine("") + border("│"));
+    result.push(border("│") + padLine(` ${this.theme.fg("dim", "↑↓/j k scroll  •  PgUp/PgDn jump  •  q/esc close")}`) + border("│"));
+    result.push(border("╰") + border("─".repeat(innerWidth)) + border("╯"));
+    return result;
+  }
+
+  invalidate(): void {}
+
+  private maxScrollOffset(): number {
+    return Math.max(0, this.lines.length - this.maxVisibleLines);
+  }
+}
+
+function compactPath(path: string): string {
+  const home = homedir();
+  return path.startsWith(home) ? `~${path.slice(home.length)}` : path;
+}
+
+function reportDirectory(): string {
+  const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+  return join(agentDir, "bench-reports");
+}
+
+function reportTimestamp(): string {
+  return new Date().toISOString().replace(/[:]/g, "-").replace(/\.\d{3}Z$/, "Z");
+}
+
+function createReportPath(mode: BenchMode, profile: BenchProfileName): string {
+  const dir = reportDirectory();
+  mkdirSync(dir, { recursive: true });
+  return join(dir, `${reportTimestamp()}-${mode}-${profile}.txt`);
+}
+
+function isInteractiveTty(): boolean {
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY);
+}
+
+function isLocalPathSpec(spec: string): boolean {
+  return spec.startsWith("/") || spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("~/");
+}
+
+function expandHome(path: string): string {
+  if (!path.startsWith("~/")) return path;
+  return join(homedir(), path.slice(2));
+}
+
+function ensureArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+}
+
+function readJsonFile(path: string): SettingsShape | null {
+  if (!existsSync(path)) return null;
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as SettingsShape;
+  } catch {
+    return null;
+  }
+}
+
+function discoverExtensionFiles(dir: string, scope: "user" | "project"): BenchTarget[] {
+  if (!existsSync(dir)) return [];
+
+  const targets: BenchTarget[] = [];
+  const entries = readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = join(dir, entry.name);
+    if (entry.isFile() && [".ts", ".js"].includes(extname(entry.name))) {
+      targets.push({
+        label: compactPath(fullPath),
+        loadSpec: fullPath,
+        key: fullPath,
+        sourceType: "extension",
+        scope,
+      });
+      continue;
+    }
+
+    if (entry.isDirectory()) {
+      for (const indexName of ["index.ts", "index.js"]) {
+        const indexPath = join(fullPath, indexName);
+        if (existsSync(indexPath) && statSync(indexPath).isFile()) {
+          targets.push({
+            label: compactPath(fullPath),
+            loadSpec: fullPath,
+            key: fullPath,
+            sourceType: "extension",
+            scope,
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  return targets;
+}
+
+function parsePiListOutput(output: string): Map<string, string> {
+  const mapping = new Map<string, string>();
+  let currentSource: string | null = null;
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.replace(/\t/g, "    ");
+    if (line.startsWith("  ") && !line.startsWith("    ")) {
+      currentSource = line.trim();
+      continue;
+    }
+
+    if (line.startsWith("    ") && currentSource) {
+      mapping.set(currentSource, line.trim());
+      currentSource = null;
+    }
+  }
+
+  return mapping;
+}
+
+async function getInstalledPackagePaths(pi: ExtensionAPI): Promise<Map<string, string>> {
+  const result = await pi.exec(PI_BIN, ["list"], { timeout: CHILD_TIMEOUT_MS });
+  if (result.code !== 0) return new Map();
+  return parsePiListOutput(result.stdout);
+}
+
+function resolveConfiguredPath(spec: string, settingsDir: string): string {
+  return isLocalPathSpec(spec) ? resolve(settingsDir, expandHome(spec)) : spec;
+}
+
+async function discoverTargets(pi: ExtensionAPI, cwd: string): Promise<BenchTarget[]> {
+  const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+  const userSettingsPath = join(agentDir, "settings.json");
+  const projectSettingsPath = join(cwd, ".pi", "settings.json");
+  const packagePaths = await getInstalledPackagePaths(pi);
+  const targets: BenchTarget[] = [];
+
+  const pushTarget = (target: BenchTarget): void => {
+    if (target.loadSpec.startsWith(packageRoot)) return;
+    targets.push(target);
+  };
+
+  const userSettings = readJsonFile(userSettingsPath);
+  for (const spec of ensureArray(userSettings?.packages)) {
+    const installedPath = packagePaths.get(spec);
+    if (!installedPath) continue;
+    pushTarget({
+      label: spec,
+      loadSpec: installedPath,
+      key: installedPath,
+      sourceType: "package",
+      scope: "user",
+    });
+  }
+  for (const spec of ensureArray(userSettings?.extensions)) {
+    const resolved = resolveConfiguredPath(spec, dirname(userSettingsPath));
+    pushTarget({
+      label: compactPath(resolved),
+      loadSpec: resolved,
+      key: resolved,
+      sourceType: "extension",
+      scope: "user",
+    });
+  }
+
+  const projectSettings = readJsonFile(projectSettingsPath);
+  for (const spec of ensureArray(projectSettings?.packages)) {
+    const installedPath = packagePaths.get(spec) ?? resolveConfiguredPath(spec, dirname(projectSettingsPath));
+    pushTarget({
+      label: spec,
+      loadSpec: installedPath,
+      key: installedPath,
+      sourceType: "package",
+      scope: "project",
+    });
+  }
+  for (const spec of ensureArray(projectSettings?.extensions)) {
+    const resolved = resolveConfiguredPath(spec, dirname(projectSettingsPath));
+    pushTarget({
+      label: compactPath(resolved),
+      loadSpec: resolved,
+      key: resolved,
+      sourceType: "extension",
+      scope: "project",
+    });
+  }
+
+  for (const target of discoverExtensionFiles(join(agentDir, "extensions"), "user")) {
+    pushTarget(target);
+  }
+  for (const target of discoverExtensionFiles(join(cwd, ".pi", "extensions"), "project")) {
+    pushTarget(target);
+  }
+
+  const deduped = new Map<string, BenchTarget>();
+  for (const target of targets) {
+    if (!existsSync(target.loadSpec) && isLocalPathSpec(target.loadSpec)) continue;
+    if (!deduped.has(target.key)) deduped.set(target.key, target);
+  }
+
+  return [...deduped.values()].sort((a, b) => a.label.localeCompare(b.label));
+}
+
+function filterTargets(targets: BenchTarget[], filter: string): BenchTarget[] {
+  if (!filter.trim()) return targets;
+  const query = filter.trim().toLowerCase();
+  return targets.filter((target) => {
+    return target.label.toLowerCase().includes(query) || target.loadSpec.toLowerCase().includes(query);
+  });
+}
+
+function parseBenchArgs(args: string): ParsedBenchArgs {
+  const trimmed = args.trim();
+  if (!trimmed) return { action: "help", profile: "quick", filter: "" };
+
+  const [action, ...rest] = trimmed.split(/\s+/);
+  let profile: BenchProfileName = "quick";
+  const remaining = [...rest];
+
+  if (remaining[0] === "deep" || remaining[0] === "--deep") {
+    profile = "deep";
+    remaining.shift();
+  } else if (remaining[0] === "quick" || remaining[0] === "--quick") {
+    profile = "quick";
+    remaining.shift();
+  }
+
+  const filter = remaining.join(" ").trim();
+  if (action === "startup" || action === "suite" || action === "report") {
+    return { action, profile, filter };
+  }
+  return { action: "help", profile: "quick", filter: "" };
+}
+
+class RpcChild {
+  private readonly child: ChildProcessWithoutNullStreams;
+  private readonly pendingResponses = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> }>();
+  private readonly pendingNotifies = new Set<PendingNotify>();
+  private buffer = "";
+  private stderrBuffer = "";
+  private readonly exitPromise: Promise<void>;
+  private exitResolved = false;
+
+  constructor(loadSpec?: string) {
+    const args = [
+      "--mode",
+      "rpc",
+      "--offline",
+      "--no-session",
+      "--no-skills",
+      "--no-prompt-templates",
+      "--no-themes",
+      "--no-extensions",
+    ];
+
+    if (loadSpec) {
+      args.push("-e", loadSpec);
+    }
+    args.push("-e", harnessPath);
+
+    this.child = spawn(PI_BIN, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        PI_BENCH_CHILD: "1",
+      },
+    });
+
+    this.child.stdout.setEncoding("utf8");
+    this.child.stdout.on("data", (chunk: string) => this.handleStdout(chunk));
+    this.child.stderr.setEncoding("utf8");
+    this.child.stderr.on("data", (chunk: string) => {
+      this.stderrBuffer += chunk;
+    });
+
+    this.exitPromise = new Promise((resolve, reject) => {
+      this.child.on("exit", (code, signal) => {
+        this.exitResolved = true;
+        for (const pending of this.pendingResponses.values()) {
+          clearTimeout(pending.timer);
+          pending.reject(new Error(`pi child exited early (${code ?? "null"}, ${signal ?? "no-signal"})`));
+        }
+        this.pendingResponses.clear();
+
+        for (const pending of this.pendingNotifies) {
+          clearTimeout(pending.timer);
+          pending.reject(new Error(`pi child exited early (${code ?? "null"}, ${signal ?? "no-signal"})`));
+        }
+        this.pendingNotifies.clear();
+        resolve();
+      });
+      this.child.on("error", reject);
+    });
+  }
+
+  private handleStdout(chunk: string): void {
+    this.buffer += chunk;
+    while (true) {
+      const newlineIndex = this.buffer.indexOf("\n");
+      if (newlineIndex === -1) return;
+      const line = this.buffer.slice(0, newlineIndex).trim();
+      this.buffer = this.buffer.slice(newlineIndex + 1);
+      if (!line) continue;
+
+      let event: any;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+
+      if (event.type === "response" && event.id && this.pendingResponses.has(event.id)) {
+        const pending = this.pendingResponses.get(event.id)!;
+        this.pendingResponses.delete(event.id);
+        clearTimeout(pending.timer);
+        if (event.success === false) {
+          pending.reject(new Error(event.error ?? `RPC command failed: ${event.command ?? event.id}`));
+        } else {
+          pending.resolve(event);
+        }
+        continue;
+      }
+
+      if (event.type === "extension_ui_request" && event.method === "notify") {
+        for (const pending of [...this.pendingNotifies]) {
+          if (!pending.predicate(event as NotifyEvent)) continue;
+          this.pendingNotifies.delete(pending);
+          clearTimeout(pending.timer);
+          pending.resolve(event as NotifyEvent);
+        }
+      }
+    }
+  }
+
+  send(command: Record<string, unknown>, timeoutMs = CHILD_TIMEOUT_MS): Promise<any> {
+    if (this.exitResolved) {
+      return Promise.reject(new Error("pi child already exited"));
+    }
+
+    const id = randomUUID();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingResponses.delete(id);
+        reject(new Error(`RPC timeout for ${String(command.type)}`));
+      }, timeoutMs);
+      this.pendingResponses.set(id, { resolve, reject, timer });
+      this.child.stdin.write(`${JSON.stringify({ ...command, id })}\n`);
+    });
+  }
+
+  waitForNotify(predicate: (event: NotifyEvent) => boolean, timeoutMs = CHILD_TIMEOUT_MS): Promise<NotifyEvent> {
+    if (this.exitResolved) {
+      return Promise.reject(new Error("pi child already exited"));
+    }
+
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pendingNotifies.delete(pending);
+        reject(new Error("Timed out waiting for benchmark marker"));
+      }, timeoutMs);
+      const pending: PendingNotify = { predicate, resolve, reject, timer };
+      this.pendingNotifies.add(pending);
+    });
+  }
+
+  async prompt(message: string, timeoutMs = CHILD_TIMEOUT_MS): Promise<void> {
+    await this.send({ type: "prompt", message }, timeoutMs);
+  }
+
+  throwIfStderr(): void {
+    const stderr = this.stderrBuffer.trim();
+    if (!stderr) return;
+
+    const firstLine = stderr.split(/\r?\n/, 1)[0].trim();
+    throw new Error(firstLine || "pi child wrote to stderr");
+  }
+
+  async close(): Promise<void> {
+    if (this.exitResolved) {
+      await this.exitPromise;
+      return;
+    }
+
+    try {
+      await this.prompt("/pi-bench-exit", 2000);
+      await Promise.race([
+        this.exitPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+      ]);
+    } catch {
+      // fall through to forced termination
+    }
+
+    if (!this.exitResolved) {
+      this.child.kill("SIGTERM");
+      await Promise.race([
+        this.exitPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 1000)),
+      ]);
+    }
+
+    if (!this.exitResolved) {
+      this.child.kill("SIGKILL");
+      await this.exitPromise;
+    }
+  }
+}
+
+async function measureStartupOnce(loadSpec?: string): Promise<number> {
+  const token = randomUUID();
+  const child = new RpcChild(loadSpec);
+  const start = nowMs();
+  try {
+    const notifyPromise = child.waitForNotify((event) => event.message === `${READY_PREFIX}${token}`);
+    await child.prompt(`/pi-bench-ready ${token}`);
+    await notifyPromise;
+    child.throwIfStderr();
+    return nowMs() - start;
+  } finally {
+    await child.close();
+  }
+}
+
+async function benchmarkStartup(loadSpec: string | undefined, warmups: number, runs: number): Promise<{ meanMs: number; medianMs: number; p95Ms: number; minMs: number; maxMs: number; samples: number[] }> {
+  const samples: number[] = [];
+  for (let index = 0; index < warmups + runs; index += 1) {
+    const duration = await measureStartupOnce(loadSpec);
+    if (index >= warmups) samples.push(duration);
+  }
+  return {
+    meanMs: average(samples),
+    medianMs: median(samples),
+    p95Ms: percentile95(samples),
+    minMs: Math.min(...samples),
+    maxMs: Math.max(...samples),
+    samples,
+  };
+}
+
+function suiteMessage(caseName: SuiteCaseName, token: string): string {
+  switch (caseName) {
+    case "command-noop":
+      return `/pi-bench-noop ${token}`;
+    case "input-handled":
+      return `${HANDLED_PREFIX}${token}`;
+    case "input-transform":
+      return `${TRANSFORM_PREFIX}${token}`;
+  }
+}
+
+function suiteMarker(caseName: SuiteCaseName, token: string): string {
+  switch (caseName) {
+    case "command-noop":
+      return `${NOOP_PREFIX}${token}`;
+    case "input-handled":
+      return `${HANDLED_PREFIX}${token}`;
+    case "input-transform":
+      return `${FINAL_PREFIX}${token}`;
+  }
+}
+
+async function measureSuiteCase(child: RpcChild, caseName: SuiteCaseName, warmups: number, runs: number): Promise<{ meanMs: number; medianMs: number; p95Ms: number; maxMs: number; samples: number[] }> {
+  const samples: number[] = [];
+
+  for (let index = 0; index < warmups + runs; index += 1) {
+    const token = randomUUID();
+    const notifyPromise = child.waitForNotify((event) => event.message === suiteMarker(caseName, token));
+    const start = nowMs();
+    await child.prompt(suiteMessage(caseName, token));
+    await notifyPromise;
+    const duration = nowMs() - start;
+    if (index >= warmups) samples.push(duration);
+  }
+
+  return {
+    meanMs: average(samples),
+    medianMs: median(samples),
+    p95Ms: percentile95(samples),
+    maxMs: Math.max(...samples),
+    samples,
+  };
+}
+
+async function benchmarkSuite(loadSpec: string | undefined, warmups: number, runs: number): Promise<Record<SuiteCaseName, { meanMs: number; medianMs: number; p95Ms: number; maxMs: number; samples: number[] }>> {
+  const child = new RpcChild(loadSpec);
+  try {
+    const readyToken = randomUUID();
+    const readyPromise = child.waitForNotify((event) => event.message === `${READY_PREFIX}${readyToken}`);
+    await child.prompt(`/pi-bench-ready ${readyToken}`);
+    await readyPromise;
+    child.throwIfStderr();
+
+    const results = {
+      "command-noop": await measureSuiteCase(child, "command-noop", warmups, runs),
+      "input-handled": await measureSuiteCase(child, "input-handled", warmups, runs),
+      "input-transform": await measureSuiteCase(child, "input-transform", warmups, runs),
+    };
+    child.throwIfStderr();
+    return results;
+  } finally {
+    await child.close();
+  }
+}
+
+function startupReportLines(
+  baseline: { meanMs: number; medianMs: number; p95Ms: number; minMs: number; maxMs: number },
+  results: StartupStats[],
+  failures: FailedTarget[],
+  filter: string,
+  profile: BenchProfileName,
+): string[] {
+  const heading = filter ? `Pi Bench Startup (${filter})` : "Pi Bench Startup";
+  const lines = [
+    heading,
+    "",
+    profileSummary(profile, "startup"),
+    "Each target row shows absolute startup timings. Delta is vs baseline mean.",
+    "",
+    "Baseline",
+    `  ${formatCell("mean", formatMs(baseline.meanMs))} | ${formatCell("median", formatMs(baseline.medianMs))} | ${formatCell("p95", formatMs(baseline.p95Ms))}`,
+    `  ${formatCell("min", formatMs(baseline.minMs))} | ${formatCell("max", formatMs(baseline.maxMs))}`,
+    "",
+  ];
+
+  for (const [index, result] of results.entries()) {
+    lines.push(formatTargetTitle(index + 1, results.length, result.label));
+    lines.push(`  ${formatCell("mean", formatMs(result.meanMs))} | ${formatCell("delta", formatDelta(result.deltaMs))} | ${formatCell("median", formatMs(result.medianMs))}`);
+    lines.push(`  ${formatCell("p95", formatMs(result.p95Ms))} | ${formatCell("min", formatMs(result.minMs))} | ${formatCell("max", formatMs(result.maxMs))}`);
+    lines.push("");
+  }
+
+  return appendFailures(lines, failures);
+}
+
+function suiteReportLines(
+  baseline: Record<SuiteCaseName, { meanMs: number; medianMs: number; p95Ms: number; maxMs: number }>,
+  results: SuiteStats[],
+  failures: FailedTarget[],
+  filter: string,
+  profile: BenchProfileName,
+): string[] {
+  const heading = filter ? `Pi Bench Suite (${filter})` : "Pi Bench Suite";
+  const lines = [
+    heading,
+    "",
+    profileSummary(profile, "suite"),
+    "Mean, p95, and max are absolute target timings. Delta is vs baseline mean for the same case.",
+    "",
+    "Baseline",
+  ]; 
+  for (const [caseName, stats] of Object.entries(baseline) as Array<[SuiteCaseName, { meanMs: number; medianMs: number; p95Ms: number; maxMs: number }]>) {
+    lines.push(`  ${caseName.padEnd(16)} mean ${formatMs(stats.meanMs)} | median ${formatMs(stats.medianMs)} | p95 ${formatMs(stats.p95Ms)} | max ${formatMs(stats.maxMs)}`);
+  }
+  lines.push("");
+
+  for (const [index, result] of results.entries()) {
+    lines.push(formatTargetTitle(index + 1, results.length, result.label));
+    for (const [caseName, stats] of Object.entries(result.cases) as Array<[SuiteCaseName, CaseStats]>) {
+      lines.push(`  ${caseName.padEnd(16)} mean ${formatMs(stats.meanMs)} | delta ${formatDelta(stats.deltaMs)} | median ${formatMs(stats.medianMs)}`);
+      lines.push(`  ${"".padEnd(16)} p95 ${formatMs(stats.p95Ms)} | max ${formatMs(stats.maxMs)}`);
+    }
+    lines.push("");
+  }
+
+  return appendFailures(lines, failures);
+}
+
+function finalizeReportLines(lines: string[], reportPath: string): string[] {
+  return [
+    ...lines,
+    `saved  ${compactPath(reportPath)}`,
+  ];
+}
+
+function benchErrorMessage(error: unknown): string {
+  if (error instanceof Error && error.message) {
+    return error.message.split(/\r?\n/, 1)[0].trim();
+  }
+
+  if (typeof error === "string") {
+    return error.split(/\r?\n/, 1)[0].trim();
+  }
+
+  return "Unknown benchmark failure";
+}
+
+function appendFailures(lines: string[], failures: FailedTarget[]): string[] {
+  if (failures.length === 0) return lines;
+
+  const nextLines = [...lines, "Failures", ""];
+  for (const [index, failure] of failures.entries()) {
+    nextLines.push(formatTargetTitle(index + 1, failures.length, failure.label));
+    nextLines.push(`  error       ${failure.error}`);
+    nextLines.push("");
+  }
+  return nextLines;
+}
+
+function persistReport(title: string, lines: string[], path: string): void {
+  lastReport = { title, lines, path };
+}
+
+async function showFullReport(ctx: any): Promise<void> {
+  if (!lastReport) {
+    ctx.ui.notify("No benchmark report yet. Run /bench startup or /bench suite first.", "info");
+    return;
+  }
+
+  if (ctx.hasUI && isInteractiveTty()) {
+    await ctx.ui.custom<void>((tui, theme, _kb, done) => {
+      return new ReportViewer(tui, theme, lastReport.title, lastReport.lines, () => done(undefined));
+    });
+    return;
+  }
+
+  ctx.ui.notify(`Full report: ${compactPath(lastReport.path)}`, "info");
+}
+
+function helpLines(): string[] {
+  return [
+    "Pi Bench",
+    "",
+    "/bench startup [quick|deep] [filter]  benchmark each discovered extension individually",
+    "/bench suite [quick|deep] [filter]    run model-free command and input benchmarks",
+    "/bench report            show the latest benchmark report",
+  ];
+}
+
+async function showLines(ctx: any, title: string, lines: string[]): Promise<void> {
+  if (ctx.hasUI && isInteractiveTty()) {
+    await ctx.ui.select(title, lines);
+    return;
+  }
+
+  ctx.ui.notify(lines.join(" | "), "info");
+}
+
+export default function piBench(pi: ExtensionAPI) {
+  pi.registerCommand("bench", {
+    description: "Benchmark Pi extensions in isolated child sessions",
+    handler: async (args, ctx) => {
+      const parsed = parseBenchArgs(args);
+
+      if (parsed.action === "report") {
+        await showFullReport(ctx);
+        return;
+      }
+
+      if (parsed.action === "help") {
+        await showLines(ctx, "Pi Bench", helpLines());
+        return;
+      }
+
+      const allTargets = await discoverTargets(pi, ctx.cwd);
+      const targets = filterTargets(allTargets, parsed.filter);
+      if (targets.length === 0) {
+        ctx.ui.notify(parsed.filter ? `No benchmark targets matched '${parsed.filter}'.` : "No benchmark targets discovered.", "warning");
+        return;
+      }
+
+      const mode: BenchMode = parsed.action;
+      const profileConfig = BENCH_PROFILES[parsed.profile];
+      ctx.ui.setStatus(BENCH_STATUS_KEY, `Running ${parsed.profile} ${mode} benchmark for ${targets.length} target(s)...`);
+
+      try {
+        if (mode === "startup") {
+          const baseline = await benchmarkStartup(undefined, profileConfig.startupWarmups, profileConfig.startupRuns);
+          const results: StartupStats[] = [];
+          const failures: FailedTarget[] = [];
+
+          for (const [index, target] of targets.entries()) {
+            ctx.ui.setStatus(BENCH_STATUS_KEY, `${parsed.profile} startup ${index + 1}/${targets.length}: ${target.label}`);
+            try {
+              const stats = await benchmarkStartup(target.loadSpec, profileConfig.startupWarmups, profileConfig.startupRuns);
+              results.push({
+                label: target.label,
+                loadSpec: target.loadSpec,
+                meanMs: stats.meanMs,
+                medianMs: stats.medianMs,
+                p95Ms: stats.p95Ms,
+                minMs: stats.minMs,
+                maxMs: stats.maxMs,
+                deltaMs: stats.meanMs - baseline.meanMs,
+              });
+            } catch (error) {
+              failures.push({
+                label: target.label,
+                loadSpec: target.loadSpec,
+                error: benchErrorMessage(error),
+              });
+            }
+          }
+
+          results.sort((a, b) => b.deltaMs - a.deltaMs);
+          const rawLines = startupReportLines(baseline, results, failures, parsed.filter, parsed.profile);
+          const path = createReportPath("startup", parsed.profile);
+          const lines = finalizeReportLines(rawLines, path);
+          writeFileSync(path, `${lines.join("\n")}\n`, "utf8");
+          persistReport(lines[0], lines, path);
+          const successCount = results.length;
+          const failureCount = failures.length;
+          ctx.ui.notify(`Startup benchmark finished: ${successCount} passed, ${failureCount} failed. Saved to ${compactPath(path)}.`, failureCount > 0 ? "warning" : "info");
+          await showFullReport(ctx);
+          return;
+        }
+
+        const baseline = await benchmarkSuite(undefined, profileConfig.suiteWarmups, profileConfig.suiteRuns);
+        const results: SuiteStats[] = [];
+        const failures: FailedTarget[] = [];
+
+        for (const [index, target] of targets.entries()) {
+          ctx.ui.setStatus(BENCH_STATUS_KEY, `${parsed.profile} suite ${index + 1}/${targets.length}: ${target.label}`);
+          try {
+            const stats = await benchmarkSuite(target.loadSpec, profileConfig.suiteWarmups, profileConfig.suiteRuns);
+            results.push({
+              label: target.label,
+              loadSpec: target.loadSpec,
+              cases: {
+                "command-noop": {
+                  meanMs: stats["command-noop"].meanMs,
+                  medianMs: stats["command-noop"].medianMs,
+                  p95Ms: stats["command-noop"].p95Ms,
+                  maxMs: stats["command-noop"].maxMs,
+                  deltaMs: stats["command-noop"].meanMs - baseline["command-noop"].meanMs,
+                },
+                "input-handled": {
+                  meanMs: stats["input-handled"].meanMs,
+                  medianMs: stats["input-handled"].medianMs,
+                  p95Ms: stats["input-handled"].p95Ms,
+                  maxMs: stats["input-handled"].maxMs,
+                  deltaMs: stats["input-handled"].meanMs - baseline["input-handled"].meanMs,
+                },
+                "input-transform": {
+                  meanMs: stats["input-transform"].meanMs,
+                  medianMs: stats["input-transform"].medianMs,
+                  p95Ms: stats["input-transform"].p95Ms,
+                  maxMs: stats["input-transform"].maxMs,
+                  deltaMs: stats["input-transform"].meanMs - baseline["input-transform"].meanMs,
+                },
+              },
+            });
+          } catch (error) {
+            failures.push({
+              label: target.label,
+              loadSpec: target.loadSpec,
+              error: benchErrorMessage(error),
+            });
+          }
+        }
+
+        results.sort((a, b) => b.cases["input-transform"].deltaMs - a.cases["input-transform"].deltaMs);
+        const rawLines = suiteReportLines(
+          {
+            "command-noop": {
+              meanMs: baseline["command-noop"].meanMs,
+              medianMs: baseline["command-noop"].medianMs,
+              p95Ms: baseline["command-noop"].p95Ms,
+              maxMs: baseline["command-noop"].maxMs,
+            },
+            "input-handled": {
+              meanMs: baseline["input-handled"].meanMs,
+              medianMs: baseline["input-handled"].medianMs,
+              p95Ms: baseline["input-handled"].p95Ms,
+              maxMs: baseline["input-handled"].maxMs,
+            },
+            "input-transform": {
+              meanMs: baseline["input-transform"].meanMs,
+              medianMs: baseline["input-transform"].medianMs,
+              p95Ms: baseline["input-transform"].p95Ms,
+              maxMs: baseline["input-transform"].maxMs,
+            },
+          },
+          results,
+          failures,
+          parsed.filter,
+          parsed.profile,
+        );
+        const path = createReportPath("suite", parsed.profile);
+        const lines = finalizeReportLines(rawLines, path);
+        writeFileSync(path, `${lines.join("\n")}\n`, "utf8");
+        persistReport(lines[0], lines, path);
+        const successCount = results.length;
+        const failureCount = failures.length;
+        ctx.ui.notify(`Suite benchmark finished: ${successCount} passed, ${failureCount} failed. Saved to ${compactPath(path)}.`, failureCount > 0 ? "warning" : "info");
+        await showFullReport(ctx);
+      } finally {
+        ctx.ui.setStatus(BENCH_STATUS_KEY, undefined);
+      }
+    },
+  });
+}

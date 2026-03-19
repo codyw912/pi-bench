@@ -1,0 +1,27 @@
+{
+  "name": "pi-bench",
+  "version": "0.1.0",
+  "description": "Benchmark Pi extensions in isolated child sessions",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "benchmark",
+    "performance"
+  ],
+  "license": "MIT",
+  "files": [
+    "extensions/**/*.ts",
+    "internal/**/*.ts",
+    "README.md"
+  ],
+  "pi": {
+    "extensions": [
+      "./extensions/index.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@mariozechner/pi-coding-agent": "*",
+    "@mariozechner/pi-tui": "*"
+  }
+}
