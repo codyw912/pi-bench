@@ -13,7 +13,8 @@
   "files": [
     "extensions/**/*.ts",
     "internal/**/*.ts",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "pi": {
     "extensions": [
