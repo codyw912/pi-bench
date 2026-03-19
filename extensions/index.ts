@@ -411,7 +411,6 @@ async function discoverTargets(pi: ExtensionAPI, cwd: string): Promise<BenchTarg
   const targets: BenchTarget[] = [];
 
   const pushTarget = (target: BenchTarget): void => {
-    if (target.loadSpec.startsWith(packageRoot)) return;
     targets.push(target);
   };
 

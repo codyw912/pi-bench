@@ -41,7 +41,6 @@ By default `pi-bench` benchmarks each target individually from:
 - `~/.pi/agent/extensions/`
 - project-local `.pi/settings.json` and `.pi/extensions/` when present
 
-`pi-bench` excludes itself from the target list.
 
 ## Install
 
