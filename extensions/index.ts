@@ -165,12 +165,40 @@ function formatDelta(value: number): string {
   return `${sign}${formatMs(Math.abs(value))}`;
 }
 
-function formatCell(label: string, value: string): string {
-  return `${label.padEnd(10)} ${value}`;
-}
-
 function formatTargetTitle(index: number, total: number, label: string): string {
   return `${String(index).padStart(String(total).length, " ")}/${total}  ${label}`;
+}
+
+type ColumnAlign = "left" | "right";
+
+function alignColumns(
+  rows: string[][],
+  options: { gap?: number; aligns?: ColumnAlign[]; indent?: string } = {},
+): string[] {
+  const { gap = 2, aligns = [], indent = "" } = options;
+  if (rows.length === 0) return [];
+
+  const colCount = Math.max(...rows.map((r) => r.length));
+  const widths: number[] = Array.from({ length: colCount }, () => 0);
+
+  for (const row of rows) {
+    for (let col = 0; col < row.length; col += 1) {
+      widths[col] = Math.max(widths[col], row[col].length);
+    }
+  }
+
+  const spacing = " ".repeat(gap);
+
+  return rows.map((row) => {
+    const cells: string[] = [];
+    for (let col = 0; col < row.length; col += 1) {
+      const value = row[col] ?? "";
+      const align = aligns[col] ?? "right";
+      cells.push(align === "right" ? value.padStart(widths[col]) : value.padEnd(widths[col]));
+    }
+    // Trim trailing whitespace from the joined line
+    return `${indent}${cells.join(spacing)}`.trimEnd();
+  });
 }
 
 function profileSummary(profile: BenchProfileName, mode: BenchMode): string {
@@ -761,33 +789,27 @@ function startupReportLines(
   profile: BenchProfileName,
 ): string[] {
   const heading = filter ? `Pi Bench Startup (${filter})` : "Pi Bench Startup";
-  const lines = [
-    heading,
-    "",
-    profileSummary(profile, "startup"),
-    "Each target row shows absolute startup timings. Delta is vs baseline mean.",
-    "",
-    "Baseline",
-    `  ${formatCell("mean", formatMs(baseline.meanMs))} | ${formatCell("median", formatMs(baseline.medianMs))} | ${formatCell("p95", formatMs(baseline.p95Ms))}`,
-    `  ${formatCell("min", formatMs(baseline.minMs))} | ${formatCell("max", formatMs(baseline.maxMs))}`,
-    "",
-  ];
 
-  for (const [index, result] of results.entries()) {
-    lines.push(formatTargetTitle(index + 1, results.length, result.label));
-    lines.push(`  ${formatCell("mean", formatMs(result.meanMs))} | ${formatCell("delta", formatDelta(result.deltaMs))} | ${formatCell("median", formatMs(result.medianMs))}`);
-    lines.push(`  ${formatCell("p95", formatMs(result.p95Ms))} | ${formatCell("min", formatMs(result.minMs))} | ${formatCell("max", formatMs(result.maxMs))}`);
-    lines.push("");
+  // Build table rows: [label, mean, median, p95, min, max, delta]
+  const header = ["", "mean", "median", "p95", "min", "max", "delta"];
+  const tableRows: string[][] = [header];
+
+  tableRows.push(["Baseline", formatMs(baseline.meanMs), formatMs(baseline.medianMs), formatMs(baseline.p95Ms), formatMs(baseline.minMs), formatMs(baseline.maxMs), ""]);
+
+  for (const result of results) {
+    tableRows.push([result.label, formatMs(result.meanMs), formatMs(result.medianMs), formatMs(result.p95Ms), formatMs(result.minMs), formatMs(result.maxMs), formatDelta(result.deltaMs)]);
   }
 
   if (combined) {
-    lines.push("Combined (all extensions loaded together)");
-    lines.push(`  ${formatCell("mean", formatMs(combined.stats.meanMs))} | ${formatCell("delta", formatDelta(combined.stats.deltaMs))} | ${formatCell("median", formatMs(combined.stats.medianMs))}`);
-    lines.push(`  ${formatCell("p95", formatMs(combined.stats.p95Ms))} | ${formatCell("min", formatMs(combined.stats.minMs))} | ${formatCell("max", formatMs(combined.stats.maxMs))}`);
-    lines.push(`  individual deltas sum  ${formatDelta(combined.sumOfIndividualDeltasMs)}`);
-    lines.push("");
+    tableRows.push([]);
+    tableRows.push(["Combined (all)", formatMs(combined.stats.meanMs), formatMs(combined.stats.medianMs), formatMs(combined.stats.p95Ms), formatMs(combined.stats.minMs), formatMs(combined.stats.maxMs), formatDelta(combined.stats.deltaMs)]);
+    tableRows.push(["  Σ individual deltas", "", "", "", "", "", formatDelta(combined.sumOfIndividualDeltasMs)]);
   }
 
+  const aligns: ColumnAlign[] = ["left", "right", "right", "right", "right", "right", "right"];
+  const table = alignColumns(tableRows, { gap: 2, aligns, indent: "  " });
+
+  const lines = [heading, "", profileSummary(profile, "startup"), "", ...table, ""];
   return appendFailures(lines, failures);
 }
 
@@ -800,39 +822,52 @@ function suiteReportLines(
   profile: BenchProfileName,
 ): string[] {
   const heading = filter ? `Pi Bench Suite (${filter})` : "Pi Bench Suite";
-  const lines = [
-    heading,
-    "",
-    profileSummary(profile, "suite"),
-    "Mean, p95, and max are absolute target timings. Delta is vs baseline mean for the same case.",
-    "",
-    "Baseline",
-  ]; 
-  for (const [caseName, stats] of Object.entries(baseline) as Array<[SuiteCaseName, { meanMs: number; medianMs: number; p95Ms: number; maxMs: number }]>) {
-    lines.push(`  ${caseName.padEnd(16)} mean ${formatMs(stats.meanMs)} | median ${formatMs(stats.medianMs)} | p95 ${formatMs(stats.p95Ms)} | max ${formatMs(stats.maxMs)}`);
-  }
-  lines.push("");
+  const caseNames: SuiteCaseName[] = ["command-noop", "input-handled", "input-transform"];
 
-  for (const [index, result] of results.entries()) {
-    lines.push(formatTargetTitle(index + 1, results.length, result.label));
-    for (const [caseName, stats] of Object.entries(result.cases) as Array<[SuiteCaseName, CaseStats]>) {
-      lines.push(`  ${caseName.padEnd(16)} mean ${formatMs(stats.meanMs)} | delta ${formatDelta(stats.deltaMs)} | median ${formatMs(stats.medianMs)}`);
-      lines.push(`  ${"".padEnd(16)} p95 ${formatMs(stats.p95Ms)} | max ${formatMs(stats.maxMs)}`);
+  // Baseline table: [case, mean, median, p95, max]
+  const baselineHeader = ["", "mean", "median", "p95", "max"];
+  const baselineRows: string[][] = [baselineHeader];
+  for (const cn of caseNames) {
+    const s = baseline[cn];
+    baselineRows.push([cn, formatMs(s.meanMs), formatMs(s.medianMs), formatMs(s.p95Ms), formatMs(s.maxMs)]);
+  }
+  const baselineAligns: ColumnAlign[] = ["left", "right", "right", "right", "right"];
+  const baselineTable = alignColumns(baselineRows, { gap: 2, aligns: baselineAligns, indent: "  " });
+
+  // Target table: [label/case, mean, delta, median, p95, max]
+  const targetHeader = ["", "mean", "delta", "median", "p95", "max"];
+  const targetRows: string[][] = [targetHeader];
+
+  for (const result of results) {
+    targetRows.push([]);
+    targetRows.push([result.label]);
+    for (const cn of caseNames) {
+      const s = result.cases[cn];
+      targetRows.push(["  " + cn, formatMs(s.meanMs), formatDelta(s.deltaMs), formatMs(s.medianMs), formatMs(s.p95Ms), formatMs(s.maxMs)]);
     }
-    lines.push("");
   }
 
   if (combined) {
-    lines.push("Combined (all extensions loaded together)");
-    for (const [caseName, stats] of Object.entries(combined.stats.cases) as Array<[SuiteCaseName, CaseStats]>) {
-      const sumDelta = combined.sumOfIndividualDeltas[caseName];
-      lines.push(`  ${caseName.padEnd(16)} mean ${formatMs(stats.meanMs)} | delta ${formatDelta(stats.deltaMs)} | median ${formatMs(stats.medianMs)}`);
-      lines.push(`  ${"".padEnd(16)} p95 ${formatMs(stats.p95Ms)} | max ${formatMs(stats.maxMs)}`);
-      lines.push(`  ${"".padEnd(16)} individual deltas sum  ${formatDelta(sumDelta)}`);
+    targetRows.push([]);
+    targetRows.push(["Combined (all)"]);
+    for (const cn of caseNames) {
+      const s = combined.stats.cases[cn];
+      const sumDelta = combined.sumOfIndividualDeltas[cn];
+      targetRows.push(["  " + cn, formatMs(s.meanMs), formatDelta(s.deltaMs), formatMs(s.medianMs), formatMs(s.p95Ms), formatMs(s.maxMs)]);
+      targetRows.push(["    Σ individual deltas", "", formatDelta(sumDelta), "", "", ""]);
     }
-    lines.push("");
   }
 
+  const targetAligns: ColumnAlign[] = ["left", "right", "right", "right", "right", "right"];
+  const targetTable = alignColumns(targetRows, { gap: 2, aligns: targetAligns, indent: "  " });
+
+  const lines = [
+    heading, "",
+    profileSummary(profile, "suite"), "",
+    "Baseline",
+    ...baselineTable, "",
+    ...targetTable, "",
+  ];
   return appendFailures(lines, failures);
 }
 
