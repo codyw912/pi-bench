@@ -18,11 +18,13 @@ It does not benchmark real provider or model latency.
 ## Commands
 
 - `/bench` - interactive menu to choose benchmark mode and profile
-- `/bench startup [quick|deep] [filter]` - benchmark startup overhead per extension
-- `/bench suite [quick|deep] [filter]` - run model-free command/input benchmarks per extension
+- `/bench startup [quick|deep|N] [filter]` - benchmark startup overhead per extension
+- `/bench suite [quick|deep|N] [filter]` - run model-free command/input benchmarks per extension
 - `/bench report` - reopen the most recent report
 
 `quick` is the default. Use `deep` when you want more measured runs and less noise.
+
+Pass a number (1–500) instead of a profile name to set an exact measured-run count. Warmups are inferred automatically. Runs above 50 show a duration warning.
 
 ## Combined Measurement
 
@@ -63,8 +65,11 @@ pi install /absolute/path/to/pi-bench
 /bench startup
 /bench startup deep
 /bench startup deep subagents
+/bench startup 100
+/bench startup 50 web-access
 /bench suite
 /bench suite deep
+/bench suite 200
 /bench suite exit
 /bench report
 ```

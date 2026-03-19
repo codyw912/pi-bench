@@ -66,7 +66,14 @@ type SettingsShape = {
 type ParsedBenchArgs = {
   action: "startup" | "suite" | "report" | "help";
   profile: BenchProfileName;
+  customRuns: number | null;
   filter: string;
+};
+
+type BenchRunConfig = {
+  warmups: number;
+  runs: number;
+  label: string;
 };
 
 type CombinedStartupInfo = {
@@ -201,12 +208,30 @@ function alignColumns(
   });
 }
 
-function profileSummary(profile: BenchProfileName, mode: BenchMode): string {
-  const config = BENCH_PROFILES[profile];
-  if (mode === "startup") {
-    return `${profile} mode  ${config.startupWarmups} warmup + ${config.startupRuns} measured runs per target`;
+const MAX_CUSTOM_RUNS = 500;
+
+function inferWarmups(runs: number): number {
+  if (runs <= 8) return 1;
+  if (runs <= 16) return 2;
+  return 3;
+}
+
+function resolveRunConfig(parsed: ParsedBenchArgs, mode: BenchMode): BenchRunConfig {
+  if (parsed.customRuns !== null) {
+    const runs = parsed.customRuns;
+    const warmups = inferWarmups(runs);
+    return { warmups, runs, label: `custom ${runs}` };
   }
-  return `${profile} mode  ${config.suiteWarmups} warmup + ${config.suiteRuns} measured runs per target case`;
+  const config = BENCH_PROFILES[parsed.profile];
+  if (mode === "startup") {
+    return { warmups: config.startupWarmups, runs: config.startupRuns, label: parsed.profile };
+  }
+  return { warmups: config.suiteWarmups, runs: config.suiteRuns, label: parsed.profile };
+}
+
+function configSummary(config: BenchRunConfig, mode: BenchMode): string {
+  const perWhat = mode === "startup" ? "per target" : "per target case";
+  return `${config.label}  ${config.warmups} warmup${config.warmups !== 1 ? "s" : ""} + ${config.runs} measured runs ${perWhat}`;
 }
 
 class ReportViewer implements Component {
@@ -303,10 +328,11 @@ function reportTimestamp(): string {
   return new Date().toISOString().replace(/[:]/g, "-").replace(/\.\d{3}Z$/, "Z");
 }
 
-function createReportPath(mode: BenchMode, profile: BenchProfileName): string {
+function createReportPath(mode: BenchMode, label: string): string {
   const dir = reportDirectory();
   mkdirSync(dir, { recursive: true });
-  return join(dir, `${reportTimestamp()}-${mode}-${profile}.txt`);
+  const safeLabel = label.replace(/\s+/g, "-");
+  return join(dir, `${reportTimestamp()}-${mode}-${safeLabel}.txt`);
 }
 
 function isInteractiveTty(): boolean {
@@ -485,10 +511,11 @@ function filterTargets(targets: BenchTarget[], filter: string): BenchTarget[] {
 
 function parseBenchArgs(args: string): ParsedBenchArgs {
   const trimmed = args.trim();
-  if (!trimmed) return { action: "help", profile: "quick", filter: "" };
+  if (!trimmed) return { action: "help", profile: "quick", customRuns: null, filter: "" };
 
   const [action, ...rest] = trimmed.split(/\s+/);
   let profile: BenchProfileName = "quick";
+  let customRuns: number | null = null;
   const remaining = [...rest];
 
   if (remaining[0] === "deep" || remaining[0] === "--deep") {
@@ -497,13 +524,19 @@ function parseBenchArgs(args: string): ParsedBenchArgs {
   } else if (remaining[0] === "quick" || remaining[0] === "--quick") {
     profile = "quick";
     remaining.shift();
+  } else if (remaining[0] && /^\d+$/.test(remaining[0])) {
+    const n = parseInt(remaining[0], 10);
+    if (n >= 1 && n <= MAX_CUSTOM_RUNS) {
+      customRuns = n;
+      remaining.shift();
+    }
   }
 
   const filter = remaining.join(" ").trim();
   if (action === "startup" || action === "suite" || action === "report") {
-    return { action, profile, filter };
+    return { action, profile, customRuns, filter };
   }
-  return { action: "help", profile: "quick", filter: "" };
+  return { action: "help", profile: "quick", customRuns: null, filter: "" };
 }
 
 class RpcChild {
@@ -785,7 +818,7 @@ function startupReportLines(
   failures: FailedTarget[],
   combined: CombinedStartupInfo | null,
   filter: string,
-  profile: BenchProfileName,
+  runConfig: BenchRunConfig,
 ): string[] {
   const heading = filter ? `Pi Bench Startup (${filter})` : "Pi Bench Startup";
 
@@ -808,7 +841,7 @@ function startupReportLines(
   const aligns: ColumnAlign[] = ["left", "right", "right", "right", "right", "right", "right"];
   const table = alignColumns(tableRows, { gap: 2, aligns, indent: "  " });
 
-  const lines = [heading, "", profileSummary(profile, "startup"), "", ...table, ""];
+  const lines = [heading, "", configSummary(runConfig, "startup"), "", ...table, ""];
   return appendFailures(lines, failures);
 }
 
@@ -818,7 +851,7 @@ function suiteReportLines(
   failures: FailedTarget[],
   combined: CombinedSuiteInfo | null,
   filter: string,
-  profile: BenchProfileName,
+  runConfig: BenchRunConfig,
 ): string[] {
   const heading = filter ? `Pi Bench Suite (${filter})` : "Pi Bench Suite";
   const caseNames: SuiteCaseName[] = ["command-noop", "input-handled", "input-transform"];
@@ -862,7 +895,7 @@ function suiteReportLines(
 
   const lines = [
     heading, "",
-    profileSummary(profile, "suite"), "",
+    configSummary(runConfig, "suite"), "",
     "Baseline",
     ...baselineTable, "",
     ...targetTable, "",
@@ -925,10 +958,10 @@ function helpLines(): string[] {
   return [
     "Pi Bench",
     "",
-    "/bench                                interactive menu",
-    "/bench startup [quick|deep] [filter]  benchmark each discovered extension individually",
-    "/bench suite [quick|deep] [filter]    run model-free command and input benchmarks",
-    "/bench report                         show the latest benchmark report",
+    "/bench                                        interactive menu",
+    `/bench startup [quick|deep|1-${MAX_CUSTOM_RUNS}] [filter]  benchmark startup overhead per extension`,
+    `/bench suite [quick|deep|1-${MAX_CUSTOM_RUNS}] [filter]    run model-free command and input benchmarks`,
+    "/bench report                                  show the latest benchmark report",
   ];
 }
 
@@ -975,10 +1008,11 @@ async function showBenchMenu(ctx: any): Promise<ParsedBenchArgs | null> {
   if (!result) return null;
 
   const [action, profile] = result.split(":");
-  if (action === "report") return { action: "report", profile: "quick", filter: "" };
+  if (action === "report") return { action: "report", profile: "quick", customRuns: null, filter: "" };
   return {
     action: action as "startup" | "suite",
     profile: (profile || "quick") as BenchProfileName,
+    customRuns: null,
     filter: "",
   };
 }
@@ -1013,19 +1047,23 @@ export default function piBench(pi: ExtensionAPI) {
       }
 
       const mode = parsed.action as BenchMode;
-      const profileConfig = BENCH_PROFILES[parsed.profile];
-      ctx.ui.setStatus(BENCH_STATUS_KEY, `Running ${parsed.profile} ${mode} benchmark for ${targets.length} target(s)...`);
+      const runConfig = resolveRunConfig(parsed, mode);
+      ctx.ui.setStatus(BENCH_STATUS_KEY, `Running ${runConfig.label} ${mode} benchmark for ${targets.length} target(s)...`);
+
+      if (runConfig.runs > 50) {
+        ctx.ui.notify(`Running ${runConfig.runs} measured runs per target — this may take a while.`, "info");
+      }
 
       try {
         if (mode === "startup") {
-          const baseline = await benchmarkStartup(undefined, profileConfig.startupWarmups, profileConfig.startupRuns);
+          const baseline = await benchmarkStartup(undefined, runConfig.warmups, runConfig.runs);
           const results: StartupStats[] = [];
           const failures: FailedTarget[] = [];
 
           for (const [index, target] of targets.entries()) {
-            ctx.ui.setStatus(BENCH_STATUS_KEY, `${parsed.profile} startup ${index + 1}/${targets.length}: ${target.label}`);
+            ctx.ui.setStatus(BENCH_STATUS_KEY, `${runConfig.label} startup ${index + 1}/${targets.length}: ${target.label}`);
             try {
-              const stats = await benchmarkStartup(target.loadSpec, profileConfig.startupWarmups, profileConfig.startupRuns);
+              const stats = await benchmarkStartup(target.loadSpec, runConfig.warmups, runConfig.runs);
               results.push({
                 label: target.label,
                 loadSpec: target.loadSpec,
@@ -1047,10 +1085,10 @@ export default function piBench(pi: ExtensionAPI) {
 
           let combinedStartup: CombinedStartupInfo | null = null;
           if (results.length > 1) {
-            ctx.ui.setStatus(BENCH_STATUS_KEY, `${parsed.profile} startup: combined (all ${targets.length} extensions)`);
+            ctx.ui.setStatus(BENCH_STATUS_KEY, `${runConfig.label} startup: combined (all ${targets.length} extensions)`);
             try {
               const allSpecs = targets.map((t) => t.loadSpec);
-              const combinedStats = await benchmarkStartup(allSpecs, profileConfig.startupWarmups, profileConfig.startupRuns);
+              const combinedStats = await benchmarkStartup(allSpecs, runConfig.warmups, runConfig.runs);
               const sumOfDeltas = results.reduce((sum, r) => sum + r.deltaMs, 0);
               combinedStartup = {
                 stats: {
@@ -1071,8 +1109,8 @@ export default function piBench(pi: ExtensionAPI) {
           }
 
           results.sort((a, b) => b.deltaMs - a.deltaMs);
-          const rawLines = startupReportLines(baseline, results, failures, combinedStartup, parsed.filter, parsed.profile);
-          const path = createReportPath("startup", parsed.profile);
+          const rawLines = startupReportLines(baseline, results, failures, combinedStartup, parsed.filter, runConfig);
+          const path = createReportPath("startup", runConfig.label);
           const lines = finalizeReportLines(rawLines, path);
           writeFileSync(path, `${lines.join("\n")}\n`, "utf8");
           persistReport(lines[0], lines, path);
@@ -1083,14 +1121,14 @@ export default function piBench(pi: ExtensionAPI) {
           return;
         }
 
-        const baseline = await benchmarkSuite(undefined, profileConfig.suiteWarmups, profileConfig.suiteRuns);
+        const baseline = await benchmarkSuite(undefined, runConfig.warmups, runConfig.runs);
         const results: SuiteStats[] = [];
         const failures: FailedTarget[] = [];
 
         for (const [index, target] of targets.entries()) {
-          ctx.ui.setStatus(BENCH_STATUS_KEY, `${parsed.profile} suite ${index + 1}/${targets.length}: ${target.label}`);
+          ctx.ui.setStatus(BENCH_STATUS_KEY, `${runConfig.label} suite ${index + 1}/${targets.length}: ${target.label}`);
           try {
-            const stats = await benchmarkSuite(target.loadSpec, profileConfig.suiteWarmups, profileConfig.suiteRuns);
+            const stats = await benchmarkSuite(target.loadSpec, runConfig.warmups, runConfig.runs);
             results.push({
               label: target.label,
               loadSpec: target.loadSpec,
@@ -1129,10 +1167,10 @@ export default function piBench(pi: ExtensionAPI) {
 
         let combinedSuite: CombinedSuiteInfo | null = null;
         if (results.length > 1) {
-          ctx.ui.setStatus(BENCH_STATUS_KEY, `${parsed.profile} suite: combined (all ${targets.length} extensions)`);
+          ctx.ui.setStatus(BENCH_STATUS_KEY, `${runConfig.label} suite: combined (all ${targets.length} extensions)`);
           try {
             const allSpecs = targets.map((t) => t.loadSpec);
-            const combinedStats = await benchmarkSuite(allSpecs, profileConfig.suiteWarmups, profileConfig.suiteRuns);
+            const combinedStats = await benchmarkSuite(allSpecs, runConfig.warmups, runConfig.runs);
             const caseNames: SuiteCaseName[] = ["command-noop", "input-handled", "input-transform"];
             const sumOfDeltas = {} as Record<SuiteCaseName, number>;
             const cases = {} as Record<SuiteCaseName, CaseStats>;
@@ -1185,9 +1223,9 @@ export default function piBench(pi: ExtensionAPI) {
           failures,
           combinedSuite,
           parsed.filter,
-          parsed.profile,
+          runConfig,
         );
-        const path = createReportPath("suite", parsed.profile);
+        const path = createReportPath("suite", runConfig.label);
         const lines = finalizeReportLines(rawLines, path);
         writeFileSync(path, `${lines.join("\n")}\n`, "utf8");
         persistReport(lines[0], lines, path);
