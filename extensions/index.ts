@@ -929,7 +929,12 @@ async function showBenchMenu(ctx: any): Promise<ParsedBenchArgs | null> {
     return {
       render: (w: number) => container.render(w),
       invalidate: () => container.invalidate(),
-      handleInput: (data: string) => { selectList.handleInput(data); tui.requestRender(); },
+      handleInput: (data: string) => {
+        if (data === "j") selectList.handleInput("\x1b[B");
+        else if (data === "k") selectList.handleInput("\x1b[A");
+        else selectList.handleInput(data);
+        tui.requestRender();
+      },
     };
   });
 
